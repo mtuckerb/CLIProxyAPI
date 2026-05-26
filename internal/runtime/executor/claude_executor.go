@@ -70,6 +70,13 @@ var oauthToolRenameMap = map[string]string{
 	"taskget":    "TaskGet",
 	"taskupdate": "TaskUpdate",
 	"tasklist":   "TaskList",
+	// Fork-local: openbrain's core tool layer. Survives the OAuth strip pass
+	// even when cloaking is active, with reverse-mapping so the client still
+	// sees the original lowercase names in responses. The user pays for the
+	// fingerprint trade-off by adding them here explicitly.
+	"tools":  "Tools",
+	"memory": "Memory",
+	"skills": "Skills",
 }
 
 // The reverse map is now computed per-request in remapOAuthToolNames so that
@@ -198,9 +205,10 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	bodyForTranslation := body
 	bodyForUpstream := body
 	oauthToken := isClaudeOAuthToken(apiKey)
+	oauthCloak := oauthFingerprintCloakActive(ctx, e.cfg, auth, apiKey)
 	var clientSource oauthClientSource
 	var oauthToolNamesReverseMap map[string]string
-	if oauthToken {
+	if oauthToken && oauthCloak {
 		clientSource = detectOAuthClientSource(getClientUserAgent(ctx))
 		// Non-OpenCode OAuth: default thinking effort to "medium" when adaptive
 		// and unspecified — bare adaptive-only payloads are a third-party tell.
@@ -220,7 +228,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	if err != nil {
 		return resp, err
 	}
-	if oauthToken {
+	if oauthToken && oauthCloak {
 		applyClaudeHeaders(httpReq, auth, apiKey, false, extraBetas, e.cfg, clientSource)
 	} else {
 		applyClaudeHeaders(httpReq, auth, apiKey, false, extraBetas, e.cfg)
@@ -384,9 +392,10 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	bodyForTranslation := body
 	bodyForUpstream := body
 	oauthToken := isClaudeOAuthToken(apiKey)
+	oauthCloakStream := oauthFingerprintCloakActive(ctx, e.cfg, auth, apiKey)
 	var clientSourceStream oauthClientSource
 	var oauthToolNamesReverseMap map[string]string
-	if oauthToken {
+	if oauthToken && oauthCloakStream {
 		clientSourceStream = detectOAuthClientSource(getClientUserAgent(ctx))
 		if clientSourceStream != oauthClientOpenCode {
 			bodyForUpstream = ensureDefaultEffort(bodyForUpstream, "medium")
@@ -403,7 +412,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	if err != nil {
 		return nil, err
 	}
-	if oauthToken {
+	if oauthToken && oauthCloakStream {
 		applyClaudeHeaders(httpReq, auth, apiKey, true, extraBetas, e.cfg, clientSourceStream)
 	} else {
 		applyClaudeHeaders(httpReq, auth, apiKey, true, extraBetas, e.cfg)
@@ -634,8 +643,9 @@ func (e *ClaudeExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Aut
 	var extraBetas []string
 	extraBetas, body = extractAndRemoveBetas(body)
 	oauthTokenCT := isClaudeOAuthToken(apiKey)
+	oauthCloakCT := oauthFingerprintCloakActive(ctx, e.cfg, auth, apiKey)
 	var clientSourceCT oauthClientSource
-	if oauthTokenCT {
+	if oauthTokenCT && oauthCloakCT {
 		clientSourceCT = detectOAuthClientSource(getClientUserAgent(ctx))
 		if clientSourceCT != oauthClientOpenCode {
 			body = ensureDefaultEffort(body, "medium")
@@ -648,7 +658,7 @@ func (e *ClaudeExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Aut
 	if err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
-	if oauthTokenCT {
+	if oauthTokenCT && oauthCloakCT {
 		applyClaudeHeaders(httpReq, auth, apiKey, false, extraBetas, e.cfg, clientSourceCT)
 	} else {
 		applyClaudeHeaders(httpReq, auth, apiKey, false, extraBetas, e.cfg)
@@ -1105,6 +1115,35 @@ func checkSystemInstructions(payload []byte) []byte {
 
 func isClaudeOAuthToken(apiKey string) bool {
 	return strings.Contains(apiKey, "sk-ant-oat")
+}
+
+// oauthFingerprintCloakActive reports whether the OAuth fingerprint cloaking
+// suite (tool stripping/renaming, baseline header forcing, default-effort
+// injection) should be applied on this request. It mirrors the gate
+// applyCloaking uses for the system-prompt rewriting path so a single
+// `cloak_mode=never` on an auth disables ALL OAuth fingerprint manipulation
+// — letting downstream agents like openbrain pass their full tool catalog +
+// system prompt through unmodified. Tradeoff: those requests bill against
+// Anthropic's overage tier instead of plan usage.
+//
+// Returns false when the apiKey isn't an OAuth token at all (no cloaking to
+// apply), when cloak_mode resolves to "never", or when the auto/empty mode
+// detects a real Claude Code client UA (which doesn't need cloaking).
+func oauthFingerprintCloakActive(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, apiKey string) bool {
+	if !isClaudeOAuthToken(apiKey) {
+		return false
+	}
+	// Resolve cloak_mode from auth attributes then layer ClaudeKey config on
+	// top — same precedence applyCloaking uses, kept identical so the two
+	// gates can never disagree.
+	attrMode, _, _, _ := getCloakConfigFromAuth(auth)
+	cloakMode := attrMode
+	if cloakCfg := resolveClaudeKeyCloakConfig(cfg, auth); cloakCfg != nil {
+		if mode := strings.TrimSpace(cloakCfg.Mode); mode != "" {
+			cloakMode = mode
+		}
+	}
+	return helps.ShouldCloak(cloakMode, getClientUserAgent(ctx))
 }
 
 // stripUnmappedOAuthTools removes any tools[] entry whose name is not in
