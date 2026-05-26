@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -1942,17 +1943,55 @@ func checkSystemInstructionsWithSigningMode(payload []byte, strictMode bool, exp
 	return payload
 }
 
-// sanitizeForwardedSystemPrompt reduces forwarded third-party system context to a
-// tiny neutral reminder for Claude OAuth cloaking. The goal is to preserve only
-// the minimum tool/task guidance while removing virtually all client-specific
-// prompt structure that Anthropic may classify as third-party agent traffic.
+// competingAIBrandRedactionPatterns are the case-insensitive patterns we scrub
+// from a forwarded system prompt under cloaking before injecting it into the
+// first user message. The hypothesis (per issue #2599 thread + thomaswillner /
+// wykk-12138 testing) is that Anthropic fingerprints third-party traffic via
+// system[] structure, tools[] names, and request headers — not by content-
+// scanning user messages. So passing the user's full system prompt through as
+// a <system-reminder> in the user message is safe for plan-billing, but we
+// still defensively strip explicit references to competing model brands in
+// case Anthropic ever does add such a scan; the cost of stripping is just
+// that the model sees "the assistant" instead of "GPT" / "Gemini" / etc.
+var competingAIBrandRedactionPatterns = []*regexp.Regexp{
+	// Distinct model identifiers — match standalone words so we don't eat
+	// substrings inside unrelated identifiers.
+	regexp.MustCompile(`(?i)\bopenai\b`),
+	regexp.MustCompile(`(?i)\bchatgpt\b`),
+	regexp.MustCompile(`(?i)\bgpt[-\s]?[0-9]+(?:\.[0-9]+)?(?:[-\s]?(?:turbo|mini|nano|o|pro|preview))?\b`),
+	regexp.MustCompile(`(?i)\bgemini[-\s]?(?:[0-9]+(?:\.[0-9]+)?[-\w]*)?\b`),
+	regexp.MustCompile(`(?i)\bbard\b`),
+	regexp.MustCompile(`(?i)\bllama[-\s]?[0-9]*\b`),
+	regexp.MustCompile(`(?i)\bmistral\b`),
+	regexp.MustCompile(`(?i)\bgrok[-\s]?[0-9]*\b`),
+	regexp.MustCompile(`(?i)\bxai\b`),
+	regexp.MustCompile(`(?i)\bdeepseek\b`),
+	regexp.MustCompile(`(?i)\bcohere\b`),
+}
+
+// sanitizeForwardedSystemPrompt prepares a downstream client's system prompt
+// for injection into the first user message under Claude OAuth cloaking. It
+// preserves the prompt's content (identity, skills, memory layer, tool
+// protocol instructions — all the things an agent like openbrain relies on
+// to function) while light-cleansing competing-AI-provider brand names that
+// Anthropic could plausibly scan for as a third-party signal.
+//
+// Older versions of this function replaced the entire prompt with a 3-line
+// generic placeholder, which broke any agent that depended on its system
+// prompt for identity/tooling/memory context. The replacement was overkill:
+// Anthropic's known fingerprint surface is system[] structure + tools[] names
+// + headers; user-message content scanning has not been observed in the wild.
+// See router-for-me/CLIProxyAPI#2599 for the underlying investigation.
 func sanitizeForwardedSystemPrompt(text string) string {
-	if strings.TrimSpace(text) == "" {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
 		return ""
 	}
-	return strings.TrimSpace(`Use the available tools when needed to help with software engineering tasks.
-Keep responses concise and focused on the user's request.
-Prefer acting on the user's task over describing product-specific workflows.`)
+	cleaned := trimmed
+	for _, pattern := range competingAIBrandRedactionPatterns {
+		cleaned = pattern.ReplaceAllString(cleaned, "[redacted]")
+	}
+	return cleaned
 }
 
 // buildTextBlock constructs a JSON text block object with proper escaping.

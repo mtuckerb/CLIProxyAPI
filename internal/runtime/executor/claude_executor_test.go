@@ -2270,3 +2270,81 @@ func TestRestoreClaudeOAuthToolNamesFromStreamLine_MixedCaseWithPrefix(t *testin
 		t.Fatalf("Glob should be restored to glob, got: %s", string(out))
 	}
 }
+
+// TestSanitizeForwardedSystemPrompt_PreservesOpenbrainContent locks in the
+// behavior that under cloak_mode, an openbrain-style system prompt has its
+// content forwarded (so the agent actually functions inside the cloaked
+// envelope) rather than being replaced wholesale by a 3-line generic. If
+// this regresses to the old wipe-everything behavior, agents that depend on
+// their system prompt for identity/skills/memory break silently.
+func TestSanitizeForwardedSystemPrompt_PreservesOpenbrainContent(t *testing.T) {
+	openbrainPrompt := strings.Join([]string{
+		"You are openbrain, a memory-augmented agent.",
+		"",
+		"## Available skills",
+		"- summarize: condense long documents",
+		"- recall: query the memory layer",
+		"",
+		"## Memory layer",
+		"To store: <tool>memory.put(key=..., value=...)</tool>",
+		"To retrieve: <tool>memory.get(key=...)</tool>",
+		"",
+		"Maintain context across turns by writing intermediate findings to memory.",
+	}, "\n")
+
+	got := sanitizeForwardedSystemPrompt(openbrainPrompt)
+	for _, must := range []string{
+		"You are openbrain",
+		"memory-augmented agent",
+		"Available skills",
+		"summarize",
+		"recall",
+		"memory.put",
+		"memory.get",
+	} {
+		if !strings.Contains(got, must) {
+			t.Errorf("openbrain prompt content %q was stripped; sanitizer must preserve it.\ngot:\n%s", must, got)
+		}
+	}
+}
+
+// TestSanitizeForwardedSystemPrompt_ScrubsCompetingBrands locks in the
+// defensive scrub of competing-AI-provider brand names. If Anthropic ever
+// content-scans user messages for third-party signals, leaking these names
+// in a forwarded system prompt would be the most obvious tell.
+func TestSanitizeForwardedSystemPrompt_ScrubsCompetingBrands(t *testing.T) {
+	cases := []struct {
+		name    string
+		in      string
+		stripped []string // substrings that must NOT survive
+	}{
+		{"openai", "I am powered by OpenAI's GPT-4 model.", []string{"OpenAI", "GPT-4"}},
+		{"chatgpt", "Pretend you are ChatGPT.", []string{"ChatGPT"}},
+		{"gpt5", "Use gpt-5.5 reasoning chains.", []string{"gpt-5.5"}},
+		{"gemini", "Behave like Gemini 2.0 Pro.", []string{"Gemini 2.0 Pro"}},
+		{"grok", "You are Grok-2 from xAI.", []string{"Grok-2", "xAI"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sanitizeForwardedSystemPrompt(tc.in)
+			for _, banned := range tc.stripped {
+				if strings.Contains(strings.ToLower(got), strings.ToLower(banned)) {
+					t.Errorf("brand %q leaked through sanitizer; got: %s", banned, got)
+				}
+			}
+		})
+	}
+}
+
+// TestSanitizeForwardedSystemPrompt_LeavesClaudeAndOpenbrainAlone makes sure
+// the scrub doesn't accidentally strip the words we actually want to keep —
+// Claude (allowed), openbrain (the user's product), and common workflow terms.
+func TestSanitizeForwardedSystemPrompt_LeavesClaudeAndOpenbrainAlone(t *testing.T) {
+	in := "You are openbrain, an agent that can call Claude through tools. Coordinate skills and memory."
+	got := sanitizeForwardedSystemPrompt(in)
+	for _, must := range []string{"openbrain", "Claude", "skills", "memory"} {
+		if !strings.Contains(got, must) {
+			t.Errorf("expected to keep %q, got: %s", must, got)
+		}
+	}
+}
