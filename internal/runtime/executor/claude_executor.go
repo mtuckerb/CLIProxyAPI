@@ -63,6 +63,13 @@ var oauthToolRenameMap = map[string]string{
 	"ls":           "LS",
 	"todoread":     "TodoRead",
 	"notebookedit": "NotebookEdit",
+	// Task* additions from upstream PR #2795: Anthropic's fingerprint check
+	// expects these in real Claude Code's tool catalog; clients that send
+	// lowercase variants would otherwise get stripped and flagged as third-party.
+	"taskcreate": "TaskCreate",
+	"taskget":    "TaskGet",
+	"taskupdate": "TaskUpdate",
+	"tasklist":   "TaskList",
 }
 
 // The reverse map is now computed per-request in remapOAuthToolNames so that
@@ -191,8 +198,15 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	bodyForTranslation := body
 	bodyForUpstream := body
 	oauthToken := isClaudeOAuthToken(apiKey)
+	var clientSource oauthClientSource
 	var oauthToolNamesReverseMap map[string]string
 	if oauthToken {
+		clientSource = detectOAuthClientSource(getClientUserAgent(ctx))
+		// Non-OpenCode OAuth: default thinking effort to "medium" when adaptive
+		// and unspecified — bare adaptive-only payloads are a third-party tell.
+		if clientSource != oauthClientOpenCode {
+			bodyForUpstream = ensureDefaultEffort(bodyForUpstream, "medium")
+		}
 		bodyForUpstream, oauthToolNamesReverseMap = prepareClaudeOAuthToolNamesForUpstream(bodyForUpstream, claudeToolPrefix, auth.ToolPrefixDisabled())
 	}
 	// Enable cch signing by default for OAuth tokens (not just experimental flag).
@@ -206,7 +220,11 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	if err != nil {
 		return resp, err
 	}
-	applyClaudeHeaders(httpReq, auth, apiKey, false, extraBetas, e.cfg)
+	if oauthToken {
+		applyClaudeHeaders(httpReq, auth, apiKey, false, extraBetas, e.cfg, clientSource)
+	} else {
+		applyClaudeHeaders(httpReq, auth, apiKey, false, extraBetas, e.cfg)
+	}
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
 		authID = auth.ID
@@ -366,8 +384,13 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	bodyForTranslation := body
 	bodyForUpstream := body
 	oauthToken := isClaudeOAuthToken(apiKey)
+	var clientSourceStream oauthClientSource
 	var oauthToolNamesReverseMap map[string]string
 	if oauthToken {
+		clientSourceStream = detectOAuthClientSource(getClientUserAgent(ctx))
+		if clientSourceStream != oauthClientOpenCode {
+			bodyForUpstream = ensureDefaultEffort(bodyForUpstream, "medium")
+		}
 		bodyForUpstream, oauthToolNamesReverseMap = prepareClaudeOAuthToolNamesForUpstream(bodyForUpstream, claudeToolPrefix, auth.ToolPrefixDisabled())
 	}
 	// Enable cch signing by default for OAuth tokens (not just experimental flag).
@@ -380,7 +403,11 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	if err != nil {
 		return nil, err
 	}
-	applyClaudeHeaders(httpReq, auth, apiKey, true, extraBetas, e.cfg)
+	if oauthToken {
+		applyClaudeHeaders(httpReq, auth, apiKey, true, extraBetas, e.cfg, clientSourceStream)
+	} else {
+		applyClaudeHeaders(httpReq, auth, apiKey, true, extraBetas, e.cfg)
+	}
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
 		authID = auth.ID
@@ -606,7 +633,13 @@ func (e *ClaudeExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Aut
 	// Extract betas from body and convert to header (for count_tokens too)
 	var extraBetas []string
 	extraBetas, body = extractAndRemoveBetas(body)
-	if isClaudeOAuthToken(apiKey) {
+	oauthTokenCT := isClaudeOAuthToken(apiKey)
+	var clientSourceCT oauthClientSource
+	if oauthTokenCT {
+		clientSourceCT = detectOAuthClientSource(getClientUserAgent(ctx))
+		if clientSourceCT != oauthClientOpenCode {
+			body = ensureDefaultEffort(body, "medium")
+		}
 		body, _ = prepareClaudeOAuthToolNamesForUpstream(body, claudeToolPrefix, auth.ToolPrefixDisabled())
 	}
 
@@ -615,7 +648,11 @@ func (e *ClaudeExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Aut
 	if err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
-	applyClaudeHeaders(httpReq, auth, apiKey, false, extraBetas, e.cfg)
+	if oauthTokenCT {
+		applyClaudeHeaders(httpReq, auth, apiKey, false, extraBetas, e.cfg, clientSourceCT)
+	} else {
+		applyClaudeHeaders(httpReq, auth, apiKey, false, extraBetas, e.cfg)
+	}
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
 		authID = auth.ID
@@ -914,7 +951,7 @@ func decodeResponseBody(body io.ReadCloser, contentEncoding string) (io.ReadClos
 	return body, nil
 }
 
-func applyClaudeHeaders(r *http.Request, auth *cliproxyauth.Auth, apiKey string, stream bool, extraBetas []string, cfg *config.Config) {
+func applyClaudeHeaders(r *http.Request, auth *cliproxyauth.Auth, apiKey string, stream bool, extraBetas []string, cfg *config.Config, oauthClientOpts ...oauthClientSource) {
 	hdrDefault := func(cfgVal, fallback string) string {
 		if cfgVal != "" {
 			return cfgVal
@@ -947,15 +984,30 @@ func applyClaudeHeaders(r *http.Request, auth *cliproxyauth.Auth, apiKey string,
 		deviceProfile = helps.ResolveClaudeDeviceProfile(auth, apiKey, ginHeaders, cfg)
 	}
 
+	// isOAuthRequest is true when applyClaudeHeaders is being called from one of
+	// the OAuth Execute paths — they pass the detected client source as a variadic
+	// arg. For OAuth we force the baseline beta/device-profile fingerprint to
+	// avoid leaking downstream client identity (incomplete X-Stainless-* values,
+	// short Anthropic-Beta sets, etc.) which Anthropic uses to flag third-party
+	// traffic for extra-usage metering. See upstream PR #2795 / issue #2599.
+	isOAuthRequest := len(oauthClientOpts) > 0
+
 	baseBetas := "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,structured-outputs-2025-12-15,fast-mode-2026-02-01,redact-thinking-2026-02-12,token-efficient-tools-2026-03-28"
-	if val := strings.TrimSpace(ginHeaders.Get("Anthropic-Beta")); val != "" {
-		baseBetas = val
-		if !strings.Contains(val, "oauth") {
-			baseBetas += ",oauth-2025-04-20"
+	if !isOAuthRequest {
+		// Non-OAuth (direct API-key): respect the client-supplied Anthropic-Beta
+		// (real workloads sometimes need extra betas). OAuth path uses baseline only.
+		if val := strings.TrimSpace(ginHeaders.Get("Anthropic-Beta")); val != "" {
+			baseBetas = val
+			if !strings.Contains(val, "oauth") {
+				baseBetas += ",oauth-2025-04-20"
+			}
 		}
 	}
 	if !strings.Contains(baseBetas, "interleaved-thinking") {
 		baseBetas += ",interleaved-thinking-2025-05-14"
+	}
+	if isOAuthRequest && !strings.Contains(baseBetas, "effort") {
+		baseBetas += ",effort-2025-11-24"
 	}
 
 	// Merge extra betas from request body and request flags.
@@ -983,7 +1035,7 @@ func applyClaudeHeaders(r *http.Request, auth *cliproxyauth.Auth, apiKey string,
 		misc.EnsureHeader(r.Header, ginHeaders, "Anthropic-Dangerous-Direct-Browser-Access", "true")
 	}
 	misc.EnsureHeader(r.Header, ginHeaders, "X-App", "cli")
-	// Values below match Claude Code 2.1.63 / @anthropic-ai/sdk 0.74.0 (updated 2026-02-28).
+	// Values below match Claude Code 2.1.108 / @anthropic-ai/sdk 0.81.0.
 	misc.EnsureHeader(r.Header, ginHeaders, "X-Stainless-Retry-Count", "0")
 	misc.EnsureHeader(r.Header, ginHeaders, "X-Stainless-Runtime", "node")
 	misc.EnsureHeader(r.Header, ginHeaders, "X-Stainless-Lang", "js")
@@ -1008,7 +1060,12 @@ func applyClaudeHeaders(r *http.Request, auth *cliproxyauth.Auth, apiKey string,
 	// Legacy mode keeps OS/Arch runtime-derived; stabilized mode pins OS/Arch
 	// to the configured baseline while still allowing newer official
 	// User-Agent/package/runtime tuples to upgrade the software fingerprint.
-	if stabilizeDeviceProfile {
+	// For ALL OAuth clients, force baseline device profile to prevent client Stainless
+	// headers (e.g. SDK version, Node version) from leaking upstream and being fingerprinted.
+	if stabilizeDeviceProfile || isOAuthRequest {
+		if !stabilizeDeviceProfile {
+			deviceProfile = helps.DefaultClaudeDeviceProfilePublic(cfg)
+		}
 		helps.ApplyClaudeDeviceProfileHeaders(r, deviceProfile)
 	} else {
 		helps.ApplyClaudeLegacyDeviceHeaders(r, ginHeaders, cfg)
@@ -1043,18 +1100,90 @@ func claudeCreds(a *cliproxyauth.Auth) (apiKey, baseURL string) {
 }
 
 func checkSystemInstructions(payload []byte) []byte {
-	return checkSystemInstructionsWithSigningMode(payload, false, false, false, "2.1.63", "", "")
+	return checkSystemInstructionsWithSigningMode(payload, false, false, false, "2.1.108", "", "")
 }
 
 func isClaudeOAuthToken(apiKey string) bool {
 	return strings.Contains(apiKey, "sk-ant-oat")
 }
 
+// stripUnmappedOAuthTools removes any tools[] entry whose name is not in
+// oauthToolRenameMap and is not an Anthropic built-in (entries with a non-empty
+// `type` field — web_search_20250305, code_execution_20250825, …). Adapted from
+// upstream PR #2795: even mapped clients leak strong third-party fingerprints
+// via tools like lsp_*, session_*, context7_*, mcp__*, custom client gateways
+// etc. Stripping uniformly for all OAuth requests is what makes the upstream
+// Claude session see a Claude Code-shaped tool catalog and stay on plan usage
+// rather than overage billing.
+//
+// Returns the rewritten body. Down-stream `remapOAuthToolNames` still runs
+// after this and handles the surviving tools' rename + tool_choice + tool_use
+// reconciliation, including building the per-request reverse map so responses
+// keep their original lowercase names for the client.
+func stripUnmappedOAuthTools(body []byte) []byte {
+	tools := gjson.GetBytes(body, "tools")
+	if !tools.Exists() || !tools.IsArray() {
+		return body
+	}
+	var toolsJSON strings.Builder
+	toolsJSON.WriteByte('[')
+	toolCount := 0
+	tools.ForEach(func(_, tool gjson.Result) bool {
+		// Anthropic built-in tools (web_search, code_execution, …) carry a
+		// non-empty `type` field. Always keep them verbatim.
+		if tool.Get("type").Exists() && tool.Get("type").String() != "" {
+			if toolCount > 0 {
+				toolsJSON.WriteByte(',')
+			}
+			toolsJSON.WriteString(tool.Raw)
+			toolCount++
+			return true
+		}
+		name := tool.Get("name").String()
+		if oauthToolsToRemove[name] {
+			return true
+		}
+		if _, ok := oauthToolRenameMap[strings.ToLower(name)]; !ok {
+			// No mapping — drop entirely.
+			return true
+		}
+		if toolCount > 0 {
+			toolsJSON.WriteByte(',')
+		}
+		toolsJSON.WriteString(tool.Raw)
+		toolCount++
+		return true
+	})
+	toolsJSON.WriteByte(']')
+	body, _ = sjson.SetRawBytes(body, "tools", []byte(toolsJSON.String()))
+	return body
+}
+
+// remapOAuthToolNamesEx is a thin wrapper around stripUnmappedOAuthTools +
+// remapOAuthToolNames matching the upstream PR #2795 signature so the
+// adversarial test file (claude_oauth_strip_unmapped_test.go) compiles. Our
+// production call path is prepareClaudeOAuthToolNamesForUpstream which uses
+// the reverse-map-returning remapOAuthToolNames directly.
+//
+// stripUnmapped=true: drop every non-builtin tool whose lowercase name isn't
+// in oauthToolRenameMap before running the rename pass. Identical behavior to
+// stripUnmappedOAuthTools + remapOAuthToolNames composed.
+func remapOAuthToolNamesEx(body []byte, stripUnmapped bool) ([]byte, bool) {
+	if stripUnmapped {
+		body = stripUnmappedOAuthTools(body)
+	}
+	body, reverseMap := remapOAuthToolNames(body)
+	return body, len(reverseMap) > 0
+}
+
 // prepareClaudeOAuthToolNamesForUpstream applies the Claude OAuth tool-name
 // transforms in the same order across request paths. Remap runs before prefixing
 // so any future non-empty prefix still composes correctly with the per-request
-// reverse map.
+// reverse map. For OAuth requests we additionally strip unmapped tools first so
+// Anthropic's fingerprint classifier doesn't see lsp_*/context7_*/session_*/etc.
+// (the leak that causes "extra usage" metering — see PR #2795 / issue #2599).
 func prepareClaudeOAuthToolNamesForUpstream(body []byte, prefix string, prefixDisabled bool) ([]byte, map[string]string) {
+	body = stripUnmappedOAuthTools(body)
 	body, reverseMap := remapOAuthToolNames(body)
 	if !prefixDisabled {
 		body = applyClaudeToolPrefix(body, prefix)
@@ -1153,17 +1282,33 @@ func remapOAuthToolNames(body []byte) ([]byte, map[string]string) {
 		body, _ = sjson.SetRawBytes(body, "tools", []byte(toolsJSON.String()))
 	}
 
-	// 2. Rename tool_choice if it references a known tool
+	// 2. Reconcile tool_choice against the (already-filtered) tools[]. After
+	// stripUnmappedOAuthTools ran upstream, a tool_choice referencing a stripped
+	// tool would be inconsistent. From upstream PR #2795:
+	//   - Anthropic built-in (web_search, code_execution, …) → keep verbatim.
+	//   - explicit removal target (oauthToolsToRemove) → drop tool_choice.
+	//   - mappable lowercase → retitle.
+	//   - unmappable non-builtin → was just stripped from tools[], drop tool_choice.
 	toolChoiceType := gjson.GetBytes(body, "tool_choice.type").String()
 	if toolChoiceType == "tool" {
 		tcName := gjson.GetBytes(body, "tool_choice.name").String()
-		if oauthToolsToRemove[tcName] {
-			// The chosen tool was removed from the tools array, so drop tool_choice to
-			// keep the payload internally consistent and fall back to normal auto tool use.
+		tcNameLower := strings.ToLower(tcName)
+		builtinTools := helps.AugmentClaudeBuiltinToolRegistry(body, nil)
+		switch {
+		case oauthToolsToRemove[tcName]:
 			body, _ = sjson.DeleteBytes(body, "tool_choice")
-		} else if newName, ok := oauthToolRenameMap[tcName]; ok && newName != tcName {
-			body, _ = sjson.SetBytes(body, "tool_choice.name", newName)
-			recordRename(tcName, newName)
+		case builtinTools[tcName]:
+			// keep
+		default:
+			if newName, ok := oauthToolRenameMap[tcNameLower]; ok {
+				if newName != tcName {
+					body, _ = sjson.SetBytes(body, "tool_choice.name", newName)
+					recordRename(tcName, newName)
+				}
+			} else {
+				// Unmapped non-builtin — was stripped from tools[].
+				body, _ = sjson.DeleteBytes(body, "tool_choice")
+			}
 		}
 	}
 
@@ -1481,6 +1626,49 @@ func stripClaudeToolPrefixFromStreamLine(line []byte, prefix string) []byte {
 	return updated
 }
 
+// oauthClientSource represents the detected downstream client type for OAuth request handling.
+type oauthClientSource int
+
+const (
+	oauthClientOpenCode oauthClientSource = iota // OpenCode (UA starts with "opencode/")
+	oauthClientOpenClaw                          // OpenClaw (UA starts with "Anthropic/JS")
+	oauthClientOther                             // Unknown third-party client
+)
+
+// detectOAuthClientSource identifies the downstream client from its User-Agent.
+// This is used ONLY on the Claude OAuth path to apply client-specific transformations.
+// ALL OAuth clients get: forced baseline device profile, full default Anthropic-Beta,
+// effort beta appended, and unmapped tools stripped. Client-specific differences:
+// OpenCode: keeps client effort value (no default injection).
+// OpenClaw and Other: also injects default effort="medium" when missing.
+// Unknown clients are treated as strict (same as OpenClaw) as a safety default.
+func detectOAuthClientSource(userAgent string) oauthClientSource {
+	ua := strings.TrimSpace(userAgent)
+	switch {
+	case strings.HasPrefix(ua, "opencode/"):
+		return oauthClientOpenCode
+	case strings.HasPrefix(ua, "Anthropic/JS"):
+		return oauthClientOpenClaw
+	default:
+		return oauthClientOther
+	}
+}
+
+// ensureDefaultEffort injects output_config.effort into the request body when thinking
+// is adaptive but no effort level is specified. This prevents bare adaptive-thinking
+// requests from non-OpenCode clients, which may be unusual compared to real Claude Code.
+func ensureDefaultEffort(body []byte, defaultEffort string) []byte {
+	thinkingType := gjson.GetBytes(body, "thinking.type").String()
+	if thinkingType != "adaptive" {
+		return body
+	}
+	if gjson.GetBytes(body, "output_config.effort").Exists() {
+		return body
+	}
+	body, _ = sjson.SetBytes(body, "output_config.effort", defaultEffort)
+	return body
+}
+
 // getClientUserAgent extracts the client User-Agent from the gin context.
 func getClientUserAgent(ctx context.Context) string {
 	if ginCtx, ok := ctx.Value("gin").(*gin.Context); ok && ginCtx != nil && ginCtx.Request != nil {
@@ -1616,7 +1804,7 @@ func generateBillingHeader(payload []byte, experimentalCCHSigning bool, version,
 }
 
 func checkSystemInstructionsWithMode(payload []byte, strictMode bool) []byte {
-	return checkSystemInstructionsWithSigningMode(payload, strictMode, false, false, "2.1.63", "", "")
+	return checkSystemInstructionsWithSigningMode(payload, strictMode, false, false, "2.1.108", "", "")
 }
 
 // checkSystemInstructionsWithSigningMode injects Claude Code-style system blocks:
@@ -1655,20 +1843,33 @@ func checkSystemInstructionsWithSigningMode(payload []byte, strictMode bool, exp
 	billingBlock := buildTextBlock(billingText, nil)
 
 	// Build system blocks matching real Claude Code structure.
-	// Important: Claude Code's internal cacheScope='org' does NOT serialize to
-	// scope='org' in the API request. Only scope='global' is sent explicitly.
-	// The system prompt prefix block is sent without cache_control.
+	// Claude Code sends each section as a SEPARATE system[] entry (not concatenated).
+	// This matches the exact block structure that Claude Code's getSystemPrompt() returns.
 	agentBlock := buildTextBlock("You are Claude Code, Anthropic's official CLI for Claude.", nil)
-	staticPrompt := strings.Join([]string{
-		helps.ClaudeCodeIntro,
-		helps.ClaudeCodeSystem,
-		helps.ClaudeCodeDoingTasks,
-		helps.ClaudeCodeToneAndStyle,
-		helps.ClaudeCodeOutputEfficiency,
-	}, "\n\n")
-	staticBlock := buildTextBlock(staticPrompt, nil)
+	usingToolsSection := helps.BuildUsingToolsSection(helps.ResolveTaskToolName(payload))
 
-	systemResult := "[" + billingBlock + "," + agentBlock + "," + staticBlock + "]"
+	// Each section is a separate text block, matching Claude Code's array structure:
+	// system[0]: billing header (no cache_control)
+	// system[1]: agent identifier (no cache_control)
+	// system[2]: intro (ClaudeCodeIntro)
+	// system[3]: system instructions (ClaudeCodeSystem)
+	// system[4]: doing tasks (ClaudeCodeDoingTasks)
+	// system[5]: actions (ClaudeCodeActions)
+	// system[6]: using tools (dynamic)
+	// system[7]: tone and style (ClaudeCodeToneAndStyle)
+	// system[8]: output efficiency (ClaudeCodeOutputEfficiency)
+	introBlock := buildTextBlock(helps.ClaudeCodeIntro, nil)
+	systemBlock := buildTextBlock(helps.ClaudeCodeSystem, nil)
+	doingTasksBlock := buildTextBlock(helps.ClaudeCodeDoingTasks, nil)
+	actionsBlock := buildTextBlock(helps.ClaudeCodeActions, nil)
+	usingToolsBlock := buildTextBlock(usingToolsSection, nil)
+	toneAndStyleBlock := buildTextBlock(helps.ClaudeCodeToneAndStyle, nil)
+	outputEfficiencyBlock := buildTextBlock(helps.ClaudeCodeOutputEfficiency, nil)
+
+	systemResult := "[" + billingBlock + "," + agentBlock + "," +
+		introBlock + "," + systemBlock + "," + doingTasksBlock + "," +
+		actionsBlock + "," + usingToolsBlock + "," + toneAndStyleBlock + "," +
+		outputEfficiencyBlock + "]"
 	payload, _ = sjson.SetRawBytes(payload, "system", []byte(systemResult))
 
 	// Collect user system instructions and prepend to first user message
