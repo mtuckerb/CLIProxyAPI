@@ -2318,6 +2318,13 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 							strings.Contains(result.Error.Message, "claude.ai/settings/usage")) {
 						statusCode = http.StatusTooManyRequests
 					}
+					// Anthropic 429 "Usage credits are required for long context
+					// requests" is per-request (the prompt exceeded Anthropic's
+					// plan long-context cap), not per-credential. Cooling the
+					// auth would block legitimate small requests for minutes;
+					// instead we skip the quota-exhausted marking via the
+					// isLongContextCreditsError branch in case 429 below.
+					// See openbrain handoff 2026-05-27 for the full motivation.
 					if isModelSupportResultError(result.Error) {
 						next := now.Add(12 * time.Hour)
 						state.NextRetryAfter = next
@@ -2353,6 +2360,15 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 								shouldSuspendModel = true
 							}
 						case 429:
+							// Long-context 429 is per-request, not per-credential
+							// (Anthropic's plan caps prompt size; the auth itself
+							// is fine for smaller follow-ups). Skip quota marking.
+							if result.Error != nil && isLongContextCreditsError(result.Error.Message) {
+								state.NextRetryAfter = time.Time{}
+								// Leave state.Quota and auth.Quota untouched so
+								// subsequent normal-size requests still go through.
+								break
+							}
 							var next time.Time
 							backoffLevel := state.Quota.BackoffLevel
 							if !disableCooling {
@@ -2739,6 +2755,23 @@ func isRequestScopedNotFoundResultError(err *Error) bool {
 	return isRequestScopedNotFoundMessage(err.Message)
 }
 
+// isLongContextCreditsError matches Anthropic's plan-long-context 429:
+//
+//	{"type":"error","error":{"type":"rate_limit_error","message":"Usage
+//	credits are required for long context requests."},"request_id":"req_…"}
+//
+// Substring is distinctive enough to avoid false positives on other
+// rate_limit_error variants (per-minute rate limits, etc.). The phrasing
+// appears in both the raw body and in the wrapped result error message
+// surfaced via cliproxyexecutor.StatusError. Documented as the trigger for
+// the per-request (not per-credential) 429 paths in case 429 / MarkResult /
+// applyAuthFailureState / isRequestInvalidError. See openbrain handoff
+// 2026-05-27 + cliproxy error log
+// /data/cliproxyapi/.cli-proxy-api/logs/error-v1-chat-completions-2026-05-27T*.log.
+func isLongContextCreditsError(msg string) bool {
+	return strings.Contains(msg, "Usage credits are required for long context")
+}
+
 // isRequestInvalidError returns true if the error represents a client request
 // error that should not be retried. Specifically, it treats 400 responses with
 // "invalid_request_error", request-scoped 404 item misses caused by `store=false`,
@@ -2771,6 +2804,18 @@ func isRequestInvalidError(err error) bool {
 		return isRequestScopedNotFoundMessage(err.Error())
 	case http.StatusUnprocessableEntity:
 		return true
+	case http.StatusTooManyRequests:
+		// Anthropic 429 "Usage credits are required for long context requests"
+		// is per-request (prompt exceeded plan long-context cap), not per-
+		// credential. Bail out of the retry/rotate loop immediately — the next
+		// auth will hit the same wall, and the existing auth is fine for
+		// smaller follow-up requests (see case 429 branch in MarkResult and
+		// applyAuthFailureState which skip the cool-down for this message).
+		// Standard 429s still fall through to return false → rotate.
+		if isLongContextCreditsError(err.Error()) {
+			return true
+		}
+		return false
 	case http.StatusInternalServerError:
 		msg := err.Error()
 		return strings.Contains(msg, "\"status\":\"UNKNOWN\"") ||
@@ -2821,6 +2866,14 @@ func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Durati
 			auth.NextRetryAfter = now.Add(12 * time.Hour)
 		}
 	case 429:
+		// Long-context 429 is per-request, not per-credential. Leave the auth
+		// in a usable state for smaller follow-up requests. Surface a distinct
+		// status message so dashboards can tell the two cases apart.
+		if resultErr != nil && isLongContextCreditsError(resultErr.Message) {
+			auth.StatusMessage = "long context credits required (request too large for plan)"
+			auth.NextRetryAfter = time.Time{}
+			break
+		}
 		auth.StatusMessage = "quota exhausted"
 		auth.Quota.Exceeded = true
 		auth.Quota.Reason = "quota"
