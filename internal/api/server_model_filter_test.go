@@ -76,7 +76,7 @@ func TestUnifiedModelsHandler_FiltersOpenAIModelList(t *testing.T) {
 	}}
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
-		c.Set("apiKey", "sk-narrow")
+		c.Set("userApiKey", "sk-narrow")
 		c.Next()
 	})
 	router.GET("/v1/models", func(c *gin.Context) {

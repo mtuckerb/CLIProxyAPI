@@ -639,14 +639,7 @@ func (s *Server) unifiedModelsHandler(openaiHandler *openai.OpenAIAPIHandler, cl
 }
 
 func apiKeyFromContext(c *gin.Context) string {
-	if c == nil {
-		return ""
-	}
-	raw, exists := c.Get("apiKey")
-	if !exists {
-		return ""
-	}
-	apiKey, _ := raw.(string)
+	apiKey, _ := clientAPIKeyFromContext(c)
 	return strings.TrimSpace(apiKey)
 }
 

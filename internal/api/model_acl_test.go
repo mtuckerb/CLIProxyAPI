@@ -24,7 +24,7 @@ func newTestRouter(cfg *config.Config, apiKey string) *gin.Engine {
 	// Stand-in for AuthMiddleware: install the api key directly into context.
 	router.Use(func(c *gin.Context) {
 		if apiKey != "" {
-			c.Set("apiKey", apiKey)
+			c.Set("userApiKey", apiKey)
 		}
 		c.Next()
 	})
@@ -340,7 +340,7 @@ func TestModelACLMiddleware_WebsocketUpgradeRejectedForRestrictedKey(t *testing.
 	}
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
-		c.Set("apiKey", "sk-narrow")
+		c.Set("userApiKey", "sk-narrow")
 		c.Next()
 	})
 	router.Use(ModelACLMiddleware(func() *config.Config { return cfg }))
@@ -383,7 +383,7 @@ func TestModelACLMiddleware_WebsocketUpgradeAllowedForUnrestrictedKey(t *testing
 	}
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
-		c.Set("apiKey", "sk-unrestricted")
+		c.Set("userApiKey", "sk-unrestricted")
 		c.Next()
 	})
 	router.Use(ModelACLMiddleware(func() *config.Config { return cfg }))
@@ -414,7 +414,7 @@ func TestModelACLMiddleware_WebsocketUpgradeRejectedUnderDenyAllDefault(t *testi
 	}
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
-		c.Set("apiKey", "sk-anything")
+		c.Set("userApiKey", "sk-anything")
 		c.Next()
 	})
 	router.Use(ModelACLMiddleware(func() *config.Config { return cfg }))
@@ -503,7 +503,7 @@ func newTestRouterWithCodexAlias(cfg *config.Config, apiKey string) *gin.Engine 
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
 		if apiKey != "" {
-			c.Set("apiKey", apiKey)
+			c.Set("userApiKey", apiKey)
 		}
 		c.Next()
 	})
@@ -573,7 +573,7 @@ func newTestRouterWithMultipart(cfg *config.Config, apiKey string) *gin.Engine {
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
 		if apiKey != "" {
-			c.Set("apiKey", apiKey)
+			c.Set("userApiKey", apiKey)
 		}
 		c.Next()
 	})

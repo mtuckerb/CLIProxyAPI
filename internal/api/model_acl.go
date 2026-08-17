@@ -20,6 +20,7 @@ package api
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -58,6 +59,38 @@ const modelACLMultipartMemoryCap int64 = 1 * 1024 * 1024 // 1 MiB
 // distinguish a client payload that exceeded the cap from an I/O failure.
 var errBodyTooLarge = errors.New("model_acl: request body exceeds cap")
 
+// clientAPIKeyContextKeys lists the gin context keys under which the access
+// layer publishes the authenticated client api key (result.Principal). The
+// current key is "userApiKey" (set by accessAuthMiddleware in
+// server_middleware.go); "apiKey" is the pre-v7 name kept as a fallback so an
+// embedding SDK user that still sets it keeps working. Keep this list in sync
+// with the access middleware — if the key is renamed again the ACL silently
+// stops enforcing.
+var clientAPIKeyContextKeys = []string{"userApiKey", "apiKey"}
+
+// clientAPIKeyFromContext returns the authenticated client api key published
+// by the access middleware, and whether any such value was present.
+func clientAPIKeyFromContext(c *gin.Context) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	for _, key := range clientAPIKeyContextKeys {
+		raw, exists := c.Get(key)
+		if !exists {
+			continue
+		}
+		switch v := raw.(type) {
+		case string:
+			return v, true
+		case nil:
+			return "", true
+		default:
+			return fmt.Sprint(v), true
+		}
+	}
+	return "", false
+}
+
 // ModelACLMiddleware enforces SDKConfig.APIKeyPolicies for the routes it is
 // installed on. The cfgFn closure is evaluated on every request so that hot
 // config reloads take effect immediately.
@@ -76,7 +109,7 @@ func ModelACLMiddleware(cfgFn func() *config.Config) gin.HandlerFunc {
 			return
 		}
 
-		raw, exists := c.Get("apiKey")
+		apiKey, exists := clientAPIKeyFromContext(c)
 		if !exists {
 			// AuthMiddleware did not run or did not identify a key. We do not
 			// enforce in that case to preserve the legacy "no auth provider =>
@@ -84,8 +117,7 @@ func ModelACLMiddleware(cfgFn func() *config.Config) gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		apiKey, ok := raw.(string)
-		if !ok || strings.TrimSpace(apiKey) == "" {
+		if strings.TrimSpace(apiKey) == "" {
 			c.Next()
 			return
 		}
