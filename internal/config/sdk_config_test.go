@@ -6,11 +6,11 @@ func TestIsModelAllowedForKey(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name    string
-		cfg     SDKConfig
-		key     string
-		model   string
-		want    bool
+		name  string
+		cfg   SDKConfig
+		key   string
+		model string
+		want  bool
 	}{
 		{
 			name:  "no policies allow-all default permits any model",
